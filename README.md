@@ -1,16 +1,44 @@
 # TypeScript MCP server template
 
-A small, forkable [Model Context Protocol](https://modelcontextprotocol.io/) server using the official `@modelcontextprotocol/sdk` 1.x, Zod, strict TypeScript, ESM and Node.js 20+. No API keys or external services required. MIT licensed.
+A small, forkable [Model Context Protocol](https://modelcontextprotocol.io/) server using the official `@modelcontextprotocol/sdk` 1.x, Zod, strict TypeScript, ESM, and Node.js 20+. No API keys or external services required. MIT licensed.
 
-It exposes two tools and one resource:
+It exposes two tools, one prompt, and one resource:
 
 | Capability | Input | Result |
 | --- | --- | --- |
 | `add` tool | `{ "a": 2, "b": 3 }` | Text: `5` |
-| `word_stats` tool | `{ "text": "Hello hello world!", "top": 1 }` | Word count, character count and ranked words, as JSON text and schema-validated `structuredContent` |
-| `info://server` resource | Resource URI | JSON with package name, version and tool names |
+| `word_stats` tool | `{ "text": "Hello hello world!", "top": 1 }` | Word count, character count, and ranked words as JSON text and schema-validated `structuredContent` |
+| `analyze_text` prompt | `{ "text": "...", "focus": "keywords" }` | Structured user prompt instructing the model to analyze the text with `word_stats` |
+| `info://server` resource | Resource URI | JSON with package name, version, registered tool names, and prompt names |
 
-`word_stats` defaults to five top words (range 1–20). Words are runs of Unicode letters/numbers, normalized to NFC and lowercased; punctuation separates words. Ties sort by word using JavaScript string order, without locale-dependent collation. Character count measures Unicode code points in the original text, including spaces and punctuation; it is not a grapheme count. Input is limited to 100,000 UTF-16 code units.
+`word_stats` defaults to five top words (range 1 to 20). Words are runs of Unicode letters/numbers, normalized to NFC and lowercased; punctuation separates words. Ties sort by word using JavaScript string order, without locale-dependent collation. Character count measures Unicode code points in the original text, including spaces and punctuation; it is not a grapheme count. Input is limited to 100,000 UTF-16 code units.
+
+## Transport architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients["MCP Clients"]
+    Local["Claude Desktop / Cursor / VS Code / Claude Code"]
+    Remote["HTTP MCP Client"]
+  end
+
+  subgraph Server["mcp-server-template"]
+    Stdio["src/stdio.ts (StdioServerTransport + SIGINT/SIGTERM)"]
+    Http["src/http.ts (Host/Origin + optional Bearer auth + timeouts)"]
+    Core["src/server.ts (TOOL_REGISTRY + PROMPT_REGISTRY)"]
+    Tools["Tools: add, word_stats"]
+    Prompt["Prompt: analyze_text"]
+    Resource["Resource: info://server"]
+  end
+
+  Local -->|stdin / stdout| Stdio
+  Remote -->|POST /mcp + optional Bearer token| Http
+  Stdio --> Core
+  Http -->|Stateless Streamable HTTP| Core
+  Core --> Tools
+  Core --> Prompt
+  Core --> Resource
+```
 
 ## Quick start
 
@@ -24,7 +52,7 @@ npm test
 npm run inspect
 ```
 
-The Inspector opens a UI for listing tools, calling them and reading resources. Try `word_stats` with `{"text":"Hello hello world!","top":1}`. It returns:
+The Inspector opens a UI for listing tools, calling them, inspecting prompts, and reading resources. Try `word_stats` with `{"text":"Hello hello world!","top":1}`. It returns:
 
 ```json
 {
@@ -40,23 +68,25 @@ After the first install, use `npm ci` for installs from `package-lock.json`.
 
 ```text
 src/
-  server.ts             createServer(): tools, schemas and resource
-  stdio.ts              Executable stdio entrypoint
-  http.ts               HTTP factory and entrypoint
+  server.ts             createServer(): shared registries, tools, prompt, and resource
+  stdio.ts              Executable stdio entrypoint with graceful shutdown
+  http.ts               Stateless Streamable HTTP factory, bearer auth, and entrypoint
   tools/
     add.ts              Pure addition function
     word-stats.ts       Pure text analysis function
 test/
-  tools.test.ts         Unit tests
-  server.test.ts        SDK Client + InMemoryTransport integration
-  http.test.ts          Real HTTP endpoint + SDK clients
+  tools.test.ts         Unit tests for pure tool logic
+  server.test.ts        SDK Client + InMemoryTransport integration (tools, prompt, resource)
+  http.test.ts          Real HTTP endpoint, Host/Origin, timeouts, and bearer auth tests
+  stdio.test.ts         Real subprocess StdioClientTransport and SIGTERM smoke tests
+.env.example            HOST, PORT, and optional MCP_AUTH_TOKEN defaults
 ```
 
 `tsc` compiles only `src/` into `dist/`. Typechecking includes tests too. The package `bin` points at `dist/stdio.js`, which preserves the Node shebang. Server identity comes from `package.json`; keep that file next to `dist/` when copying the build.
 
-## Add your own tool
+## Add your own tool or prompt
 
-Put business logic in a pure function under `src/tools/`, then import and register it inside `createServer()` in `src/server.ts`. For example:
+Put business logic in a pure function under `src/tools/`, add the tool name to `TOOL_REGISTRY` in `src/server.ts`, and register it inside `createServer()`. Because `info://server` derives its tool and prompt lists from `TOOL_REGISTRY` and `PROMPT_REGISTRY`, the resource updates automatically.
 
 ```ts
 // src/tools/greet.ts
@@ -68,9 +98,9 @@ export function greet(name: string): string {
 // Add this import at the top:
 import { greet } from "./tools/greet.js";
 
-// Add this registration inside createServer():
+// Add `greet: "greet"` to TOOL_REGISTRY, then register inside createServer():
 server.registerTool(
-  "greet",
+  TOOL_REGISTRY.greet,
   {
     description: "Greet someone by name.",
     inputSchema: { name: z.string().min(1).max(100) },
@@ -79,18 +109,26 @@ server.registerTool(
 );
 ```
 
-The SDK validates arguments against the Zod schema. Follow `word_stats` for an `outputSchema` and `structuredContent`; keep a text representation for clients that display text results. Update the tool list in `info://server`, add tests, and rebuild before restarting your client. See the [SDK v1 server guide](https://ts.sdk.modelcontextprotocol.io/server) for other capabilities.
+For prompts, follow the `analyze_text` registration in `src/server.ts`: add its name to `PROMPT_REGISTRY`, declare a Zod `argsSchema`, and return `messages` for the client. See the [SDK v1 server guide](https://ts.sdk.modelcontextprotocol.io/server) for other capabilities.
 
-## Transports and scripts
+## Transports and configuration
+
+See `.env.example` for supported environment variables:
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `HOST` | Bind address for Streamable HTTP | `127.0.0.1` |
+| `PORT` | Bind port for Streamable HTTP | `3000` |
+| `MCP_AUTH_TOKEN` | Optional bearer token required on `POST /mcp` | Empty (disabled) |
 
 ### Stdio
 
 ```sh
 npm start       # Runs node dist/stdio.js; build first
-npm run dev    # Watches src/stdio.ts with tsx
+npm run dev     # Watches src/stdio.ts with tsx
 ```
 
-Use stdio when a local MCP client launches the server as a child process. Running it in a terminal waits for MCP messages; it is not an interactive CLI. Stdout carries protocol messages only. Send diagnostics to stderr with `console.error`.
+Use stdio when a local MCP client launches the server as a child process. Running it in a terminal waits for MCP messages; it is not an interactive CLI. Stdout carries protocol messages only. Send diagnostics to stderr with `console.error`. `SIGINT` and `SIGTERM` trigger graceful shutdown.
 
 ### Streamable HTTP
 
@@ -101,20 +139,21 @@ curl http://127.0.0.1:3000/health
 # {"status":"ok"}
 ```
 
-The endpoint is `http://127.0.0.1:3000/mcp`. Configure `HOST` and `PORT` in the process environment; defaults are `127.0.0.1` and `3000`. For example, in a POSIX shell:
+The endpoint is `http://127.0.0.1:3000/mcp`. To require bearer authentication on `/mcp`, set `MCP_AUTH_TOKEN`:
 
 ```sh
-HOST=127.0.0.1 PORT=3001 npm run start:http
-npx tsx watch src/http.ts
+HOST=127.0.0.1 PORT=3001 MCP_AUTH_TOKEN="replace-with-strong-secret" npm run start:http
 ```
 
-HTTP uses **stateless mode**: every POST gets a fresh `McpServer` and `StreamableHTTPServerTransport`, with JSON responses and no session ID. There is no persistent server-to-client stream, session storage or resumability. `GET /mcp` and `DELETE /mcp` return `405 Method Not Allowed`, as there is no stream or session to manage. `GET /health` returns JSON. Use HTTP for a separately running process or as a starting point for a secured network service.
+When `MCP_AUTH_TOKEN` is set, requests to `/mcp` must include `Authorization: Bearer <token>`. Verification uses SHA-256 digests with `crypto.timingSafeEqual`. `GET /health` remains unauthenticated for readiness probes. When `MCP_AUTH_TOKEN` is unset, the server stays open on loopback.
+
+HTTP uses **stateless mode**: every POST gets a fresh `McpServer` and `StreamableHTTPServerTransport`, with JSON responses and no session ID. `GET /mcp` and `DELETE /mcp` return `405 Method Not Allowed`. The Node HTTP server configures `requestTimeout` (30s) and `headersTimeout` (10s) by default.
 
 | Script | Purpose |
 | --- | --- |
 | `npm run build` | Compile TypeScript to `dist/` |
 | `npm run typecheck` | Check source and test types without emitting |
-| `npm test` | Run unit, in-memory integration and real HTTP tests |
+| `npm test` | Run unit, in-memory, HTTP, and compiled stdio subprocess tests |
 | `npm run inspect` | Build and launch MCP Inspector against stdio |
 
 ## Connect a client
@@ -123,7 +162,7 @@ Build first. Replace `/absolute/path/mcp-server-template` below with your checko
 
 ### Claude Desktop
 
-Open Settings → Developer → Edit Config and merge this into `claude_desktop_config.json`, preserving any existing servers. Quit and reopen the app after saving. See the [local server setup guide](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
+Open Settings -> Developer -> Edit Config and merge this into `claude_desktop_config.json`, preserving any existing servers. Quit and reopen the app after saving. See the [local server setup guide](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
 
 ```json
 {
@@ -146,7 +185,7 @@ claude mcp add --transport http template-http http://127.0.0.1:3000/mcp
 claude mcp list
 ```
 
-Use `/mcp` inside Claude Code to check the connection.
+If `MCP_AUTH_TOKEN` is enabled, pass `--header "Authorization: Bearer <token>"` to `claude mcp add`. Use `/mcp` inside Claude Code to check the connection.
 
 ### Cursor
 
@@ -187,18 +226,26 @@ For a separately running HTTP server, replace the entry with `{"type":"http","ur
 
 ## Testing
 
-Unit tests exercise pure logic, including Unicode, empty input and ranking ties. The in-memory test uses an SDK `Client` to initialize, list tools/resources, call both tools, read `info://server` and check schema rejection. The HTTP test binds an ephemeral port and connects two independent SDK clients; it also checks health, unsupported methods, malformed JSON and Host/Origin rejection. No external services are needed.
+Build before running tests so the subprocess stdio test can execute `dist/stdio.js`:
+
+```sh
+npm run typecheck
+npm run build
+npm test
+```
+
+Unit tests exercise pure logic, including Unicode, empty input, and ranking ties. The in-memory test uses an SDK `Client` to initialize, list and call tools, retrieve the `analyze_text` prompt, read `info://server`, and verify schema rejection. The HTTP test checks stateless clients, health, unsupported methods, malformed JSON, Host/Origin rejection, timeouts, and `MCP_AUTH_TOKEN` bearer authentication. The stdio test spawns the compiled `dist/stdio.js` binary over `StdioClientTransport` and verifies graceful `SIGTERM` shutdown.
 
 ## Security and forking
 
-- HTTP binds to loopback by default and has no authentication. Add authentication, authorization, TLS, request limits and deployment-specific validation before exposing it beyond your machine.
-- Host validation helps prevent DNS rebinding: accepted authorities are `127.0.0.1`, `localhost`, `[::1]` and the configured `HOST`, each with the bound port. Wildcard bind addresses (`0.0.0.0`, `::`) are excluded from this allowlist. If you bind a wildcard address, only loopback authorities work until you explicitly extend validation for your deployment.
-- Requests with an `Origin` must match `http://` plus the validated Host exactly. Cross-origin requests are rejected; CORS is not enabled. Configure an explicit trusted host/origin policy when adding a reverse proxy, TLS or browser access. Host/Origin checks are not authentication.
-- Example tools are offline and read-only. Treat new tools as code running with the server process's permissions. Validate inputs, bound work, protect secrets and avoid logging sensitive tool data. `.env` is ignored but is not automatically loaded.
+- HTTP binds to loopback by default. Set `MCP_AUTH_TOKEN` (and add TLS, rate limiting, and deployment-specific validation) before exposing it beyond your machine.
+- Host validation helps prevent DNS rebinding: accepted authorities are `127.0.0.1`, `localhost`, `[::1]`, and the configured `HOST`, each with the bound port. Wildcard bind addresses (`0.0.0.0`, `::`) are excluded from this allowlist.
+- Requests with an `Origin` must match `http://` plus the validated Host exactly. Cross-origin requests are rejected; CORS is not enabled.
+- Example tools are offline and read-only. Treat new tools as code running with the server process's permissions. Validate inputs, bound work, protect secrets, and avoid logging sensitive tool data. `.env` is ignored and is not automatically loaded.
 
-Fork the repository, rename the package and bin in `package.json`, update descriptions and resource metadata, and replace the example tools. Run `npm install` to refresh lockfile metadata after renaming, then typecheck, build and test. Keep the MIT copyright and license notice.
+Fork the repository, rename the package and bin in `package.json`, update descriptions and resource metadata, and replace the example tools. Run `npm install` to refresh lockfile metadata after renaming, then typecheck, build, and test. Keep the MIT copyright and license notice.
 
-Built by [BuildFound](https://buildfound.com), a founder-led AI product studio.
+Built by [BuildFound](https://buildfound.com). AI consulting and custom AI development. We put AI to work inside companies and build products for founders.
 
 ## License
 

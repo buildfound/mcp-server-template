@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createServer } from "../src/server.js";
+import { REGISTERED_PROMPTS, REGISTERED_TOOLS, createServer } from "../src/server.js";
 
-test("SDK client discovers and uses tools and resources in memory", async (t) => {
+test("SDK client discovers and uses tools, prompts, and resources in memory", async (t) => {
   const server = createServer();
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -13,7 +13,7 @@ test("SDK client discovers and uses tools and resources in memory", async (t) =>
   await client.connect(clientTransport);
 
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["add", "word_stats"]);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [...REGISTERED_TOOLS].sort());
   assert.ok(tools.find((tool) => tool.name === "word_stats")?.outputSchema);
   const sum = await client.callTool({ name: "add", arguments: { a: 2, b: 3 } });
   assert.deepEqual(sum.content, [{ type: "text", text: "5" }]);
@@ -31,6 +31,37 @@ test("SDK client discovers and uses tools and resources in memory", async (t) =>
   const defaults = await client.callTool({ name: "word_stats", arguments: { text: "" } });
   assert.deepEqual(defaults.structuredContent, { wordCount: 0, characterCount: 0, topWords: [] });
 
+  const { prompts } = await client.listPrompts();
+  assert.deepEqual(prompts.map((prompt) => prompt.name), [...REGISTERED_PROMPTS]);
+
+  const defaultPrompt = await client.getPrompt({
+    name: "analyze_text",
+    arguments: { text: "Fast reliable tools win." },
+  });
+  assert.equal(defaultPrompt.messages.length, 1);
+  assert.equal(defaultPrompt.messages[0]?.role, "user");
+  assert.equal(defaultPrompt.messages[0]?.content.type, "text");
+  if (defaultPrompt.messages[0]?.content.type === "text") {
+    assert.ok(defaultPrompt.messages[0].content.text.includes("word_stats"));
+    assert.ok(defaultPrompt.messages[0].content.text.includes("Fast reliable tools win."));
+  }
+
+  const focusedPrompt = await client.getPrompt({
+    name: "analyze_text",
+    arguments: { text: "Focus on keywords here.", focus: "keywords" },
+  });
+  assert.equal(focusedPrompt.messages[0]?.content.type, "text");
+  if (focusedPrompt.messages[0]?.content.type === "text") {
+    assert.ok(focusedPrompt.messages[0].content.text.includes("Focus your analysis on keywords."));
+  }
+
+  await assert.rejects(() =>
+    client.getPrompt({
+      name: "analyze_text",
+      arguments: { text: "hello", focus: "invalid_focus" },
+    }),
+  );
+
   const { resources } = await client.listResources();
   assert.equal(resources[0]?.uri, "info://server");
   assert.equal(resources[0]?.mimeType, "application/json");
@@ -40,7 +71,8 @@ test("SDK client discovers and uses tools and resources in memory", async (t) =>
   const info = JSON.parse(contents[0].text);
   assert.equal(info.name, "mcp-server-template");
   assert.equal(info.version, client.getServerVersion()?.version);
-  assert.deepEqual(info.tools, ["add", "word_stats"]);
+  assert.deepEqual(info.tools, REGISTERED_TOOLS);
+  assert.deepEqual(info.prompts, REGISTERED_PROMPTS);
 
   for (const args of [{ text: "hello", top: 0 }, { text: "hello", top: 1.5 }, { text: 42 }]) {
     const invalid = await client.callTool({ name: "word_stats", arguments: args });

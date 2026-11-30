@@ -1,9 +1,32 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer as createNodeServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer } from "./server.js";
 
-export function createHttpServer(host = "127.0.0.1") {
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+
+export interface HttpServerOptions {
+  authToken?: string;
+  requestTimeoutMs?: number;
+  headersTimeoutMs?: number;
+}
+
+function verifyBearerToken(header: string | undefined, expectedToken: string): boolean {
+  if (!header) return false;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  const provided = match?.[1];
+  if (!provided) return false;
+
+  const providedDigest = createHash("sha256").update(provided, "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expectedToken, "utf8").digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
+}
+
+export function createHttpServer(host = "127.0.0.1", options: HttpServerOptions = {}) {
+  const authToken = options.authToken?.trim() || undefined;
+
   const httpServer = createNodeServer(async (req, res) => {
     // Validate the authority before routing, including on /health.
     const address = httpServer.address();
@@ -25,6 +48,15 @@ export function createHttpServer(host = "127.0.0.1") {
     }
     if (path !== "/mcp") {
       res.writeHead(404).end("Not found");
+      return;
+    }
+    if (authToken && !verifyBearerToken(req.headers.authorization, authToken)) {
+      res
+        .writeHead(401, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "WWW-Authenticate": 'Bearer realm="mcp"',
+        })
+        .end("Unauthorized");
       return;
     }
     // Stateless mode has no persistent SSE stream or session to delete.
@@ -50,6 +82,10 @@ export function createHttpServer(host = "127.0.0.1") {
       else res.end();
     }
   });
+
+  httpServer.requestTimeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  httpServer.headersTimeout = options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+
   return httpServer;
 }
 
@@ -60,7 +96,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("PORT must be an integer from 0 to 65535");
   }
-  const server = createHttpServer(host);
+  const authToken = process.env.MCP_AUTH_TOKEN?.trim() || undefined;
+  const server = createHttpServer(host, { authToken });
   server.on("error", (error) => {
     console.error("HTTP server failed:", error);
     process.exitCode = 1;
